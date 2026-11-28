@@ -11,6 +11,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-    uses: albertopeisan/shared-workflows/.github/workflows/auto-version-tag.yml@964c5fca63234cefd9f8a4257bf6278bc8a6a9da # v2.8.0
+    uses: ./.github/workflows/auto-version-tag.yml # vendored v2.8.0: a public repo cannot call a private reusable workflow
     with:
       runs_on: ${{ vars.CI_RUNS_ON }} # empty: GitHub; set: the OCI runner
