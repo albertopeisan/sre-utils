@@ -1,0 +1,243 @@
+# Vendored copy of albertopeisan/shared-workflows .github/workflows/auto-version-tag.yml at
+# v2.8.0 (964c5fca63234cefd9f8a4257bf6278bc8a6a9da). sre-utils is public and GitHub does not let a
+# public repository call a private repository's reusable workflow, so it keeps its own copy.
+name: Auto semver tagging
+run-name: Create semver tag
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: 'The runner, as JSON (platform CI-19, ADR-069). Empty, the default, is GitHub''s ubuntu-24.04. A caller routes its jobs to its self-hosted runner by passing its repository variable CI_RUNS_ON, which holds ["self-hosted","linux","ARM64","oci","trusted"].'
+        type: string
+        required: false
+        default: ""
+    outputs:
+      tag:
+        description: Resolved semver tag.
+        value: ${{ jobs.create-version-tag.outputs.tag }}
+      bump:
+        description: Bump used to resolve the tag.
+        value: ${{ jobs.create-version-tag.outputs.bump }}
+      target_sha:
+        description: Target commit SHA used for tagging.
+        value: ${{ jobs.create-version-tag.outputs.target_sha }}
+      created:
+        description: Whether a new tag was created.
+        value: ${{ jobs.create-version-tag.outputs.created }}
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  create-version-tag:
+    runs-on: ${{ inputs.runs_on && fromJSON(inputs.runs_on) || 'ubuntu-24.04' }}
+    concurrency:
+      group: auto-version-tag-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      bump: ${{ steps.bump.outputs.bump }}
+      target_sha: ${{ steps.target.outputs.sha }}
+      created: ${{ steps.create_decision.outputs.created }}
+
+    steps:
+      - name: Resolve target SHA
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          target_sha="${{ github.event.workflow_run.head_sha }}"
+          if [[ -z "${target_sha}" ]]; then
+            target_sha="${GITHUB_SHA}"
+          fi
+
+          echo "sha=${target_sha}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved target SHA ${target_sha}."
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Detect bump trigger
+        id: bump
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        with:
+          script: |
+            const defaultBump = "patch";
+            const targetSha = (process.env.TARGET_SHA || "").trim();
+            const bumpPriority = { none: 0, patch: 1, minor: 2, major: 3 };
+            let selectedBump = "none";
+
+            function collectBumps(text) {
+              const result = [];
+              if (!text) return result;
+              const matches = text.matchAll(/\[(Major|Minor|Patch)\]/gi);
+              for (const match of matches) {
+                result.push((match[1] || "").toLowerCase());
+              }
+              return result;
+            }
+
+            function pickHighest(current, candidate) {
+              if (!candidate || !bumpPriority[candidate]) return current;
+              return bumpPriority[candidate] > bumpPriority[current] ? candidate : current;
+            }
+
+            let commitTitle = "";
+            try {
+              const commit = await github.rest.repos.getCommit({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: targetSha
+              });
+              commitTitle = (commit.data?.commit?.message || "").split("\n")[0];
+            } catch (error) {
+              core.warning(`Could not read commit message for ${targetSha}: ${error.message}`);
+            }
+
+            for (const bump of collectBumps(commitTitle)) {
+              selectedBump = pickHighest(selectedBump, bump);
+            }
+
+            try {
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                commit_sha: targetSha
+              });
+
+              if (Array.isArray(prs)) {
+                for (const pr of prs) {
+                  for (const bump of collectBumps(pr.title || "")) {
+                    selectedBump = pickHighest(selectedBump, bump);
+                  }
+                }
+              }
+            } catch (error) {
+              core.warning(`Could not inspect PR titles for ${targetSha}: ${error.message}`);
+            }
+
+            if (selectedBump === "none") {
+              selectedBump = defaultBump;
+            }
+
+            core.info(`Commit title: "${commitTitle}"`);
+            core.info(`Selected bump: ${selectedBump}`);
+            core.setOutput("bump", selectedBump);
+
+      - name: Compute next version tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bump="${{ steps.bump.outputs.bump }}"
+          tag_prefix="v"
+
+          case "${bump}" in
+            major|minor|patch) ;;
+            *)
+              echo "Invalid bump type: ${bump}. Expected major, minor, or patch." >&2
+              exit 1
+              ;;
+          esac
+
+          semver_pattern="^${tag_prefix}[0-9]+\.[0-9]+\.[0-9]+$"
+
+          git fetch --tags --force
+
+          existing_tag_on_head="$(git tag --points-at HEAD | grep -E "${semver_pattern}" | sort -V | tail -n 1 || true)"
+          if [[ -n "${existing_tag_on_head}" ]]; then
+            echo "tag=${existing_tag_on_head}" >> "${GITHUB_OUTPUT}"
+            echo "Commit already has semver tag ${existing_tag_on_head}."
+            exit 0
+          fi
+
+          latest_tag="$(git tag --list --sort=-v:refname | grep -E "${semver_pattern}" | head -n 1 || true)"
+
+          if [[ -z "${latest_tag}" ]]; then
+            current_major=0
+            current_minor=0
+            current_patch=0
+          else
+            clean_tag="${latest_tag#"${tag_prefix}"}"
+            IFS='.' read -r current_major current_minor current_patch <<< "${clean_tag}"
+          fi
+
+          case "${bump}" in
+            major)
+              next_major=$((current_major + 1))
+              next_minor=0
+              next_patch=0
+              ;;
+            minor)
+              next_major=${current_major}
+              next_minor=$((current_minor + 1))
+              next_patch=0
+              ;;
+            patch)
+              next_major=${current_major}
+              next_minor=${current_minor}
+              next_patch=$((current_patch + 1))
+              ;;
+          esac
+
+          next_tag="${tag_prefix}${next_major}.${next_minor}.${next_patch}"
+          echo "tag=${next_tag}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved next semver tag ${next_tag} from bump ${bump}."
+
+      - name: Determine if tag creation is required
+        id: create_decision
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="${{ steps.version.outputs.tag }}"
+          target_sha="${{ steps.target.outputs.sha }}"
+
+          git fetch --tags --force
+
+          existing_tag_sha="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
+          if [[ -n "${existing_tag_sha}" ]]; then
+            if [[ "${existing_tag_sha}" == "${target_sha}" ]]; then
+              echo "created=false" >> "${GITHUB_OUTPUT}"
+              echo "Tag ${tag} already exists on ${target_sha}. Skipping creation."
+              exit 0
+            fi
+
+            echo "Tag ${tag} already exists on ${existing_tag_sha}, expected ${target_sha}." >&2
+            exit 1
+          fi
+
+          echo "created=true" >> "${GITHUB_OUTPUT}"
+          echo "Tag ${tag} does not exist yet and will be created on ${target_sha}."
+
+      - name: Create and push tag
+        if: steps.create_decision.outputs.created == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="${{ steps.version.outputs.tag }}"
+          target_sha="${{ steps.target.outputs.sha }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag "${tag}" "${target_sha}"
+          git push origin "${tag}"
+
+      - name: Report result
+        shell: bash
+        run: |
+          echo "Tag status:"
+          echo "  created = ${{ steps.create_decision.outputs.created }}"
+          echo "  tag     = ${{ steps.version.outputs.tag }}"
+          echo "  bump    = ${{ steps.bump.outputs.bump }}"
+          echo "  sha     = ${{ steps.target.outputs.sha }}"
